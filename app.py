@@ -45,7 +45,7 @@ def load_and_clean_data(filepath):
         st.error(f"Error loading data: {e}")
         return None
 
-def calculate_metrics(df):
+def calculate_metrics(df, comm_per_vol=4.0):
     """
     Calculates performance metrics.
     """
@@ -54,8 +54,26 @@ def calculate_metrics(df):
         
     df = df.sort_values('Time')
     
-    # Equity Curve
-    equity_df = df.dropna(subset=['Balance'])[['Time', 'Balance']].copy()
+    
+    # Apply Custom Commission (Dynamic)
+    df['Simulated_Comm'] = 0.0
+    # Apply to rows that are likely closed trades (Profit != 0 usually means close, or 'out')
+    # Use 'out' direction if available for precision, fall back to Profit != 0
+    if 'Direction' in df.columns:
+        mask = df['Direction'].astype(str).str.lower() == 'out'
+        df.loc[mask, 'Simulated_Comm'] = df.loc[mask, 'Volume'] * comm_per_vol
+    else:
+        mask = df['Profit'] != 0
+        df.loc[mask, 'Simulated_Comm'] = df.loc[mask, 'Volume'] * comm_per_vol
+        
+    # Calculate Adjusted Balance
+    # Adjusted Balance = Original Balance - Cumulative Simulated Commission
+    df['Adjusted_Balance'] = df['Balance'] - df['Simulated_Comm'].cumsum()
+    
+    # Use Adjusted Balance for Metrics
+    equity_df = df.dropna(subset=['Balance'])[['Time', 'Adjusted_Balance']].copy()
+    equity_df.rename(columns={'Adjusted_Balance': 'Balance'}, inplace=True)
+    
     if equity_df.empty:
         return {}
         
@@ -91,7 +109,12 @@ def calculate_metrics(df):
     
     # Trade Stats
     # Identify trades by 'Profit' != 0 or 'Direction' == 'out'
+    # Start with dataframe copy to keep Simulated_Comm
     closed_trades = df[df['Profit'] != 0].copy()
+    
+    # Adjust Profit for trades
+    closed_trades['Net_Profit'] = closed_trades['Profit'] - closed_trades['Simulated_Comm']
+    
     total_trades = len(closed_trades)
     
     win_rate = 0
@@ -99,9 +122,10 @@ def calculate_metrics(df):
     avg_holding_min = 0 # Minutes
     
     if total_trades > 0:
-        wins = len(closed_trades[closed_trades['Profit'] > 0])
+        # Use Net Profit for win rate calculation
+        wins = len(closed_trades[closed_trades['Net_Profit'] > 0])
         win_rate = wins / total_trades
-        avg_profit = closed_trades['Profit'].mean()
+        avg_profit = closed_trades['Net_Profit'].mean()
         
         # Avg Holding Period (Minutes)
         # Logic: Match 'in' and 'out' deals by Symbol using FIFO (First-In, First-Out)
@@ -152,24 +176,46 @@ def calculate_metrics(df):
         # Let's assume Balance change = Profit + Swap + Commission.
         # So Pre_Bal = Balance - (Profit + Swap + Commission)
         
-        # Safe extraction
-        profits = closed_trades['Profit'].fillna(0)
+        # Safe extraction of Net Profit (adjusted for commission)
+        net_profits = closed_trades['Net_Profit'].fillna(0)
+        
+        # Pre-trade balance calculation needs to use the Adjusted Balance logic
+        # But 'Balance' column in closed_trades is the Original raw balance.
+        # We need the Adjusted Balance at that point effectively.
+        # Adjusted Balance = Original Balance - Cumulative Comm.
+        # Trade Pct = Net Profit / (Adjusted Balance PRE trade)
+        
+        # Let's map Adjusted Balance to these rows
+        # We computed df['Adjusted_Balance'] earlier.
+        # closed_trades is a copy, so let's join or assume index alignment if we didn't reset index.
+        # We didn't reset index in calculate_metrics.
+        
+        # Get Adjusted Balance from original df using index
+        adj_balances = df.loc[closed_trades.index, 'Adjusted_Balance']
+        
+        # This Adjusted Balance is POST trade (because the Balance column is post trade).
+        # We need PRE trade adjusted balance.
+        # Pre_Adj_Balance = Adj_Balance - Net_Profit
+        # Wait. 
+        # Adj_Balance = Bal - Comm_Cum
+        # Net_Profit = Profit - Comm_Trade - Swap - Commission_Original
+        # (Assuming Profit column is Gross Profit? Usually 'Profit' in these files is Net of trade price diff, but maybe not Swaps/Comm.)
+        # The file has separate Swap and Commission cols. 
+        # So Real Net Change = Profit + Swap + Comm + Other
+        # And we added Simulated_Comm (as a cost).
+        # So Total Net Change = (Profit + Swap + Comm) - Simulated_Comm
+        
         swaps = closed_trades['Swap'].fillna(0) if 'Swap' in closed_trades.columns else 0
         comms = closed_trades['Commission'].fillna(0) if 'Commission' in closed_trades.columns else 0
         
-        # Net result of the trade row
-        net_result = profits + swaps + comms
+        total_net_change = closed_trades['Profit'] + swaps + comms - closed_trades['Simulated_Comm']
         
-        # Pre-trade balance
-        # If Balance is missing in some rows, fill ffill
-        current_balances = closed_trades['Balance'].fillna(method='ffill')
-        
-        pre_balances = current_balances - net_result
+        pre_trade_balance = adj_balances - total_net_change
         
         # Avoid division by zero
-        pre_balances = pre_balances.replace(0, np.nan)
+        pre_trade_balance = pre_trade_balance.replace(0, np.nan)
         
-        trade_pcts = (net_result / pre_balances)
+        trade_pcts = (total_net_change / pre_trade_balance)
         
         best_trade_pct = trade_pcts.max()
         worst_trade_pct = trade_pcts.min()
@@ -204,11 +250,23 @@ def calculate_metrics(df):
 # --- Main App ---
 st.title("Strategy Performance Tearsheet")
 
+# Sidebar for inputs
+with st.sidebar:
+    st.header("Settings")
+    comm_input = st.number_input(
+        "Commission per Volume ($)", 
+        min_value=0.0, 
+        max_value=100.0, 
+        value=4.0, 
+        step=0.5,
+        help="Simulated commission subtracted from each trade based on volume."
+    )
+
 data_file = 'data.xlsx'
 df = load_and_clean_data(data_file)
 
 if df is not None:
-    metrics = calculate_metrics(df)
+    metrics = calculate_metrics(df, comm_per_vol=comm_input)
     
     if metrics:
         # Row 1: Key Performance
