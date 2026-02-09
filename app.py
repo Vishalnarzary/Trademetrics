@@ -52,6 +52,7 @@ def calculate_metrics(df, comm_per_vol=4.0):
     if df is None or df.empty:
         return {}
         
+    df = df.copy()
     df = df.sort_values('Time')
     
     
